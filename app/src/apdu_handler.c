@@ -37,12 +37,6 @@
 
 static bool tx_initialized = false;
 
-// Storage for the review-pending re-entrancy lock declared in actions.h.
-// Gates handleApdu so no new APDU can mutate tx / hdPath / G_io_apdu_buffer
-// state while a user review is on screen (BLE transport in particular has
-// no equivalent SDK-level guard).
-volatile bool g_review_pending = false;
-
 static const char *msg_error1 = "Expert Mode";
 static const char *msg_error2 = "Required";
 
@@ -479,11 +473,19 @@ void handleApdu(volatile uint32_t *flags, volatile uint32_t *tx, uint32_t rx) {
 
     BEGIN_TRY {
         TRY {
-            // Reject every incoming APDU while a user review is pending.
-            // Every terminal callback in actions.c clears the flag; a
-            // concurrent APDU landing during the review window throws here
-            // without touching shared state.
-            if (review_is_pending()) {
+            // Refuse every incoming APDU while a review or an error modal owns
+            // the screen, so a second command cannot replace the tx buffer,
+            // hdPath or parsed context behind the request being answered.
+            // zxlib arms the lock where it draws the review or the expert-mode
+            // modal and releases it on approve, reject, error accept and on
+            // the idle screen, which also recovers an IO reset mid-review.
+            //
+            // This does not protect G_io_apdu_buffer: by the time handleApdu
+            // runs, the SDK has already copied the new command there, and the
+            // refusal writes its status word over bytes 0..1. SDKs from
+            // v26.6.1 refuse such a command with 0x6901 in io_legacy before
+            // copying it, on USB, BLE and NFC alike.
+            if (view_review_is_pending()) {
                 THROW(APDU_CODE_COMMAND_NOT_ALLOWED);
             }
 
@@ -496,11 +498,6 @@ void handleApdu(volatile uint32_t *flags, volatile uint32_t *tx, uint32_t rx) {
                 THROW(APDU_CODE_WRONG_LENGTH);
             }
             uint8_t instruction = G_io_apdu_buffer[OFFSET_INS];
-
-            // Handle this case as ins number
-            if (instruction == INS_GET_ADDR_ETH && cla == CLA_ETH) {
-                handleGetEthAddr(flags, tx, rx);
-            }
 
             switch (instruction) {
                 case INS_GET_VERSION: {
@@ -516,6 +513,14 @@ void handleApdu(volatile uint32_t *flags, volatile uint32_t *tx, uint32_t rx) {
                 }
 
                 case INS_SIGN_ED25519: {
+                    // INS 0x02 is INS_GET_ADDR_ETH under CLA_ETH and
+                    // INS_SIGN_ED25519 under CLA. Dispatch on the class so a
+                    // single request reaches exactly one handler.
+                    if (cla == CLA_ETH) {
+                        zemu_log("INS_GET_ADDR_ETH\n");
+                        handleGetEthAddr(flags, tx, rx);
+                        break;
+                    }
                     CHECK_PIN_VALIDATED()
                     handleSignEd25519(flags, tx, rx);
                     break;
@@ -562,18 +567,8 @@ void handleApdu(volatile uint32_t *flags, volatile uint32_t *tx, uint32_t rx) {
                 default:
                     THROW(APDU_CODE_INS_NOT_SUPPORTED);
             }
-
-            // If the dispatched handler entered an async user review,
-            // arm the re-entrancy lock. Cleared by each terminal
-            // callback in actions.c.
-            if ((*flags & IO_ASYNCH_REPLY) != 0) {
-                review_mark_pending();
-            }
         }
-        CATCH(EXCEPTION_IO_RESET) {
-            review_clear_pending();
-            THROW(EXCEPTION_IO_RESET);
-        }
+        CATCH(EXCEPTION_IO_RESET) { THROW(EXCEPTION_IO_RESET); }
         CATCH_OTHER(e) {
             switch (e & 0xF000) {
                 case 0x6000:
@@ -583,13 +578,6 @@ void handleApdu(volatile uint32_t *flags, volatile uint32_t *tx, uint32_t rx) {
                 default:
                     sw = 0x6800 | (e & 0x7FF);
                     break;
-            }
-            // Clear the review lock on every error path except the
-            // one that rejected an incoming APDU while a review was
-            // pending — in that case the legitimate in-flight review
-            // must keep its lock.
-            if (e != APDU_CODE_COMMAND_NOT_ALLOWED) {
-                review_clear_pending();
             }
             G_io_apdu_buffer[*tx] = sw >> 8;
             G_io_apdu_buffer[*tx + 1] = sw;
