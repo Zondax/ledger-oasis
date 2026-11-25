@@ -620,7 +620,7 @@ describe('Standard-Adr0008-0', function () {
       console.log(responseSign)
 
       expect(responseSign.return_code).toEqual(0x6984)
-      expect(responseSign.error_message).toEqual('Data is invalid')
+      expect(responseSign.error_message).toEqual('Data is invalid : Unexpected field')
     } finally {
       await sim.close()
     }
@@ -1027,7 +1027,7 @@ describe('Standard-Adr0008-0', function () {
       console.log(resp)
 
       expect(resp.return_code).toEqual(0x6984)
-      expect(resp.error_message).toEqual('Data is invalid')
+      expect(resp.error_message).toEqual('Data is invalid : Invalid name length (max 50 characters)')
     } finally {
       await sim.close()
     }
