@@ -40,6 +40,9 @@ use panic_handler::PanicHandler;
 
 mod bolos;
 
+#[cfg(all(target_arch = "arm", target_os = "none"))]
+mod aeabi_unaligned;
+
 fn debug(_msg: &str) {}
 
 #[cfg(not(test))]
