@@ -34,7 +34,11 @@ const CLA_ETH = 0xe0
 const INS_02 = 0x02
 
 const SW_OK = 0x9000
-const SW_COMMAND_NOT_ALLOWED = 0x6986
+// The SDK shipped with the ledger-app-builder image zxlib v52 pins arms a TOCTOU
+// latch in io_legacy when an APDU is accepted and clears it on reply. While armed,
+// io_legacy_apdu_rx answers new commands with SWO_COMMAND_NOT_ACCEPTED itself, so a
+// racing APDU is now refused one layer below the app's own review gate.
+const SW_COMMAND_NOT_ACCEPTED = 0x6901
 const SW_INS_NOT_SUPPORTED = 0x6d00
 const SW_CLA_NOT_SUPPORTED = 0x6e00
 
@@ -65,6 +69,15 @@ async function raw(port: number, hex: string, timeoutMs = 45000): Promise<string
 }
 
 const statusOf = (r: string) => parseInt(r.slice(-4), 16)
+
+const APDU_BUFFER_SIZE = 260
+// An ETH address reply is [65][uncompressed pubkey][40][address as hex text], and
+// the address review screen reads that text from the same G_io_apdu_buffer offset.
+const ETH_ADDRESS_OFFSET = 1 + 65 + 1
+const ethAddressOf = (r: string) =>
+  Buffer.from(r, 'hex')
+    .subarray(ETH_ADDRESS_OFFSET, ETH_ADDRESS_OFFSET + 40)
+    .toString('ascii')
 
 // Named to match the `jest -t 'Standard'` filter the CI job runs; a describe
 // block outside that pattern is silently skipped there.
@@ -106,7 +119,10 @@ describe('Standard-APDU-Dispatch', function () {
       // A second request for a *different* account must not be served while
       // that review is up, otherwise it would move the reply out from under it.
       const raced = await raw(port, apdu(CLA_ETH, INS_02, 0x00, 0x00, ethPath(9)))
-      expect(statusOf(raced)).toEqual(SW_COMMAND_NOT_ALLOWED)
+      // The SDK in the pinned builder image refuses it in io_legacy, before the
+      // command is copied into G_io_apdu_buffer and on every transport, so the
+      // app's own gate (0x6986) is never reached here.
+      expect(statusOf(raced)).toEqual(SW_COMMAND_NOT_ACCEPTED)
 
       await pending
     } finally {
@@ -132,7 +148,11 @@ describe('Standard-APDU-Dispatch', function () {
 
       for (let i = 0; i < 12; i += 1) {
         const events = await sim.getEvents()
-        const text = events.slice(-4).map((e: any) => e.text).filter(Boolean).join(' | ')
+        const text = events
+          .slice(-4)
+          .map((e: any) => e.text)
+          .filter(Boolean)
+          .join(' | ')
         if (/APPROVE/i.test(text)) {
           await sim.clickBoth()
           break
@@ -148,6 +168,75 @@ describe('Standard-APDU-Dispatch', function () {
       // ...and the device serves requests again afterwards.
       const afterwards = await raw(port, apdu(CLA_ETH, INS_02, 0x00, 0x00, ethPath(0)))
       expect(statusOf(afterwards)).toEqual(SW_OK)
+    } finally {
+      await sim.close()
+    }
+  })
+
+  test.concurrent.each(buttonModels)('a raced command cannot change the address under review', async function (m) {
+    const sim = new Zemu(m.path)
+    try {
+      await sim.start({ ...defaultOptions, model: m.name })
+      const port = (sim as any).speculosApiPort
+
+      const reference = await raw(port, apdu(CLA_ETH, INS_02, 0x00, 0x00, ethPath(0)))
+      expect(statusOf(reference)).toEqual(SW_OK)
+      const other = await raw(port, apdu(CLA_ETH, INS_02, 0x00, 0x00, ethPath(9)))
+      expect(statusOf(other)).toEqual(SW_OK)
+
+      const address = ethAddressOf(reference)
+      const otherAddress = ethAddressOf(other)
+      expect(otherAddress).not.toEqual(address)
+
+      // Speculos hands every reply the device sends to each pending /apdu call, so
+      // the refusal of the racing command below also resolves this request, and
+      // the reply to the approval is not observable here. It is not asserted.
+      const pending = raw(port, apdu(CLA_ETH, INS_02, 0x01, 0x00, ethPath(0)), 90000).catch(() => '')
+      await Zemu.sleep(2500)
+
+      // A full-size command carrying a different address at the offset the review
+      // screen and the reply both read from.
+      const racing = Buffer.alloc(APDU_BUFFER_SIZE)
+      racing.set([CLA_ETH, INS_02, 0x00, 0x00, APDU_BUFFER_SIZE - 5])
+      racing.write(otherAddress, ETH_ADDRESS_OFFSET, 'ascii')
+      const raced = await raw(port, racing.toString('hex'))
+      expect(statusOf(raced)).toEqual(SW_COMMAND_NOT_ACCEPTED)
+      await pending
+      const drawnBeforeRace = (await sim.getEvents()).length
+
+      for (let i = 0; i < 12; i += 1) {
+        const events = await sim.getEvents()
+        const text = events
+          .slice(-4)
+          .map((e: any) => e.text)
+          .filter(Boolean)
+          .join(' | ')
+        if (/APPROVE/i.test(text)) {
+          break
+        }
+        await sim.clickRight()
+      }
+
+      // Nano address pages re-read G_io_apdu_buffer as they are drawn, and
+      // app_reply_address() replies from that same buffer. Pages drawn after the
+      // race still showing the real address prove the racing command was never
+      // copied in, so the reply is intact as well; on an SDK without the latch they
+      // show the injected address. The address is paged across lines, so stitch
+      // the hex-only lines back together.
+      const shown = (await sim.getEvents())
+        .slice(drawnBeforeRace)
+        .map((e: any) => e.text as string)
+        .filter(t => /^[0-9a-f]+$/.test(t ?? ''))
+        .join('')
+      expect(shown).toContain(address)
+      expect(shown).not.toContain(otherAddress)
+
+      await sim.clickBoth()
+      await Zemu.sleep(500)
+
+      // The approval released the device, so it serves requests again.
+      const afterwards = await raw(port, apdu(CLA_ETH, INS_02, 0x00, 0x00, ethPath(0)))
+      expect(afterwards).toEqual(reference)
     } finally {
       await sim.close()
     }
